@@ -1,0 +1,8 @@
+2026-11-17 00:04:30,675 action=RECV endpoint=192.168.56.1:50000 kind=join bytes=136 
+2026-11-17 00:04:30,676 action=SEND endpoint=239.255.42.99:50000 kind=join bytes=136 
+2026-11-17 00:04:30,677 action=RECV endpoint=192.168.56.1:63397 kind=conflict bytes=180 
+2026-11-17 00:04:33,413 action=RECV endpoint=192.168.56.1:50000 kind=heartbeat bytes=141 
+2026-11-17 00:04:33,415 action=SEND endpoint=192.168.56.1:63397 kind=conflict bytes=180 
+2026-11-17 00:04:36,643 action=RECV endpoint=192.168.56.1:50000 kind=leave bytes=137 
+2026-11-17 00:04:36,644 action=SEND endpoint=239.255.42.99:50000 kind=leave bytes=137 
+2026-11-17 00:04:36,646 action=RECV endpoint=192.168.56.1:63397 kind=conflict bytes=180 

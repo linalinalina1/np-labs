@@ -1,0 +1,3 @@
+2026-11-17 00:04:56,919 action=RECV endpoint=192.168.56.1:50000 kind=join bytes=136 
+2026-11-17 00:04:56,920 action=SEND endpoint=239.255.42.99:50000 kind=join bytes=136 
+2026-11-17 00:04:56,921 action=RECV endpoint=192.168.56.1:63397 kind=conflict bytes=180 
