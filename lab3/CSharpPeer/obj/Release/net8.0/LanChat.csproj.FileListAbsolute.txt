@@ -1,0 +1,15 @@
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\bin\Release\net8.0\LanChat.exe
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\bin\Release\net8.0\LanChat.deps.json
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\bin\Release\net8.0\LanChat.runtimeconfig.json
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\bin\Release\net8.0\LanChat.dll
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\bin\Release\net8.0\LanChat.pdb
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\obj\Release\net8.0\LanChat.GeneratedMSBuildEditorConfig.editorconfig
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\obj\Release\net8.0\LanChat.AssemblyInfoInputs.cache
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\obj\Release\net8.0\LanChat.AssemblyInfo.cs
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\obj\Release\net8.0\LanChat.csproj.CoreCompileInputs.cache
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\obj\Release\net8.0\LanChat.sourcelink.json
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\obj\Release\net8.0\LanChat.dll
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\obj\Release\net8.0\refint\LanChat.dll
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\obj\Release\net8.0\LanChat.pdb
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\obj\Release\net8.0\LanChat.genruntimeconfig.cache
+C:\projects\uni\TUM\sem 5\NP\NP-labs\lab3\CSharpPeer\obj\Release\net8.0\ref\LanChat.dll
