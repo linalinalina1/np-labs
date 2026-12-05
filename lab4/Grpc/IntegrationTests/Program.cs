@@ -4,6 +4,86 @@ using Grpc.Core;
 using Grpc.Net.Client;
 using GrpcContracts;
 
+if (args.Length == 5 && args[0] == "--publish"
+	&& Uri.TryCreate(args[1], UriKind.Absolute, out var publishAddress))
+{
+	using var publishChannel = GrpcChannel.ForAddress(publishAddress);
+	var publishClient = new Broker.BrokerClient(publishChannel);
+	try
+	{
+		var result = await publishClient.PublishAsync(new PublishRequest
+		{
+			Topic = args[2],
+			Sender = args[3],
+			Body = args[4]
+		});
+		Console.WriteLine($"ID\t{result.Id}");
+		return 0;
+	}
+	catch (RpcException exception)
+	{
+		Console.Error.WriteLine($"RPC_ERROR\t{exception.StatusCode}\t{exception.Status.Detail}");
+		return 1;
+	}
+}
+
+if (args.Length == 6 && args[0] == "--publish-many"
+	&& Uri.TryCreate(args[1], UriKind.Absolute, out var publishManyAddress)
+	&& int.TryParse(args[5], out var publishCount) && publishCount > 0)
+{
+	using var publishManyChannel = GrpcChannel.ForAddress(publishManyAddress);
+	var publishManyClient = new Broker.BrokerClient(publishManyChannel);
+	var publishTasks = Enumerable.Range(0, publishCount).Select(async index =>
+	{
+		var body = $"{args[4]}-{index:D3}";
+		var result = await publishManyClient.PublishAsync(new PublishRequest
+		{
+			Topic = args[2],
+			Sender = args[3],
+			Body = body
+		});
+		return (result.Id, Body: body);
+	});
+	try
+	{
+		foreach (var result in await Task.WhenAll(publishTasks))
+		{
+			Console.WriteLine($"ID\t{result.Id}\t{result.Body}");
+		}
+		return 0;
+	}
+	catch (RpcException exception)
+	{
+		Console.Error.WriteLine($"RPC_ERROR\t{exception.StatusCode}\t{exception.Status.Detail}");
+		return 1;
+	}
+}
+
+if (args.Length == 4 && args[0] == "--receive"
+	&& Uri.TryCreate(args[1], UriKind.Absolute, out var receiveAddress)
+	&& int.TryParse(args[3], out var receiveCount) && receiveCount > 0)
+{
+	using var receiveChannel = GrpcChannel.ForAddress(receiveAddress);
+	var receiveClient = new Broker.BrokerClient(receiveChannel);
+	using var receiveCall = receiveClient.Subscribe(new SubscribeRequest { Topic = args[2] });
+	try
+	{
+		await receiveCall.ResponseHeadersAsync;
+		Console.WriteLine("READY");
+		for (var index = 0; index < receiveCount && await receiveCall.ResponseStream.MoveNext(); index++)
+		{
+			var message = receiveCall.ResponseStream.Current;
+			Console.WriteLine($"MESSAGE\t{message.Id}\t{message.Topic}\t{message.Sender}\t{message.Body}\t{message.Time}");
+		}
+		return 0;
+	}
+	catch (RpcException exception)
+	{
+		Console.Error.WriteLine($"RPC_ERROR\t{exception.StatusCode}\t{exception.Status.Detail}");
+		return 1;
+	}
+}
+
 if (args.Length == 2 && args[0] == "--list-topics"
 	&& Uri.TryCreate(args[1], UriKind.Absolute, out var listAddress))
 {
@@ -26,7 +106,7 @@ if (args.Length == 2 && args[0] == "--list-topics"
 
 if (args.Length != 1 || !Uri.TryCreate(args[0], UriKind.Absolute, out var brokerAddress))
 {
-	Console.Error.WriteLine("Usage: GrpcIntegrationTests <broker-address>");
+	Console.Error.WriteLine("Usage: GrpcIntegrationTests <broker-address> | --list-topics <address> | --publish <address> <topic> <sender> <body> | --publish-many <address> <topic> <sender> <prefix> <count> | --receive <address> <topic> <count>");
 	return 2;
 }
 

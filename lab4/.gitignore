@@ -3,6 +3,8 @@
 /data/
 /demo-data/
 /strangers-demo-data/
+/grpc-data/
+/grpc-demo-data/
 /tokens.json
 /tokens.local.json
 /tokens.*.local.json
@@ -12,3 +14,5 @@
 /tests/artifacts/
 /tests/TestResults/
 /demo-task2/
+
+/Grpc/Broker/grpc-demo-data/

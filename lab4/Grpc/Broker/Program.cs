@@ -16,6 +16,22 @@ if (!Uri.TryCreate(address, UriKind.Absolute, out var listenAddress)
 	return;
 }
 
+var storageDirectory = args.ElementAtOrDefault(1)
+	?? Environment.GetEnvironmentVariable("GRPC_BROKER_STORAGE_DIR")
+	?? "grpc-data";
+var brokerState = new GrpcBrokerState(Path.GetFullPath(storageDirectory));
+try
+{
+	brokerState.LoadPersistentData();
+}
+catch (Exception exception)
+{
+	GrpcLog.Write("storage", "-", "-", "-", $"startup failed {exception.GetType().Name}");
+	Console.Error.WriteLine($"Could not load gRPC broker storage: {exception.Message}");
+	Environment.ExitCode = 1;
+	return;
+}
+
 var builder = WebApplication.CreateBuilder();
 builder.WebHost.UseUrls(address);
 builder.WebHost.ConfigureKestrel(options =>
@@ -23,6 +39,7 @@ builder.WebHost.ConfigureKestrel(options =>
 	options.ConfigureEndpointDefaults(endpoint => endpoint.Protocols = HttpProtocols.Http2);
 });
 builder.Services.AddGrpc();
+builder.Services.AddSingleton(brokerState);
 
 var app = builder.Build();
 app.MapGrpcService<GrpcBrokerService>();
@@ -38,7 +55,12 @@ await serverTask;
 
 internal sealed class GrpcBrokerService : Broker.BrokerBase
 {
-	private static readonly ConcurrentDictionary<string, TopicState> Topics = new(StringComparer.Ordinal);
+	private readonly GrpcBrokerState _brokerState;
+
+	public GrpcBrokerService(GrpcBrokerState brokerState)
+	{
+		_brokerState = brokerState;
+	}
 
 	public override Task<PublishReply> Publish(PublishRequest request, ServerCallContext context)
 	{
@@ -49,7 +71,7 @@ internal sealed class GrpcBrokerService : Broker.BrokerBase
 			throw new RpcException(new Status(StatusCode.InvalidArgument, "A valid topic and sender are required."));
 		}
 
-		var state = Topics.GetOrAdd(request.Topic, static topic => new TopicState(topic));
+	var state = _brokerState.GetOrAddTopic(request.Topic);
 		Message message;
 		lock (state.Sync)
 		{
@@ -62,18 +84,27 @@ internal sealed class GrpcBrokerService : Broker.BrokerBase
 				Time = Timestamp.FromDateTime(DateTime.UtcNow)
 			};
 
+			try
+			{
+				_brokerState.PersistMessages(request.Topic, state.Messages.Append(message).ToArray());
+			}
+			catch (Exception exception)
+			{
+				GrpcLog.Write("persistence", client, request.Topic, message.Id.ToString(), $"failed {exception.GetType().Name}");
+				throw new RpcException(new Status(StatusCode.Unavailable, "The message could not be committed to storage."));
+			}
+
 			state.Messages.Add(message);
 			state.LastId = message.Id;
 			var recipients = state.Subscribers.ToArray();
 			if (!state.Pending.Writer.TryWrite(new DeliveryBatch(message, recipients)))
 			{
-				state.Messages.RemoveAt(state.Messages.Count - 1);
-				state.LastId--;
-				GrpcLog.Write("Publish", client, request.Topic, message.Id.ToString(), "queue unavailable");
+				GrpcLog.Write("Publish", client, request.Topic, message.Id.ToString(), "queue unavailable after commit");
 				throw new RpcException(new Status(StatusCode.Unavailable, "The topic delivery queue is unavailable."));
 			}
 		}
 
+		GrpcLog.Write("persistence", client, request.Topic, message.Id.ToString(), "committed");
 		GrpcLog.Write("Publish", client, request.Topic, message.Id.ToString(), "accepted");
 		return Task.FromResult(new PublishReply { Id = message.Id });
 	}
@@ -87,7 +118,7 @@ internal sealed class GrpcBrokerService : Broker.BrokerBase
 			throw new RpcException(new Status(StatusCode.InvalidArgument, "A valid topic is required."));
 		}
 
-		var state = Topics.GetOrAdd(request.Topic, static topic => new TopicState(topic));
+		var state = _brokerState.GetOrAddTopic(request.Topic);
 		var subscriber = new SubscriberConnection(client);
 		lock (state.Sync)
 		{
@@ -124,7 +155,7 @@ internal sealed class GrpcBrokerService : Broker.BrokerBase
 	public override Task<ListTopicsReply> ListTopics(ListTopicsRequest request, ServerCallContext context)
 	{
 		var reply = new ListTopicsReply();
-		foreach (var entry in Topics.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+		foreach (var entry in _brokerState.Topics.OrderBy(pair => pair.Key, StringComparer.Ordinal))
 		{
 			lock (entry.Value.Sync)
 			{

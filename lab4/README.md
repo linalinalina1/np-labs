@@ -359,6 +359,75 @@ dotnet build MessageBroker.sln
 ./tests/Restarts.Tests.ps1
 ./tests/Strangers.Tests.ps1
 ./tests/Grpc.Integration.Tests.ps1
+./tests/Grpc.Restarts.Tests.ps1
 ```
 
-The three HTTP suites continue to verify the existing 46 Part 1 checks. The gRPC suite reports its own results and does not rely on REST endpoints, a temporary build directory, or configured environment variables.
+The three HTTP suites continue to verify the existing 46 Part 1 checks. The gRPC suites use generated clients and standard per-project output folders; the gRPC restart suite uses temporary storage and does not rely on REST endpoints or configured environment variables.
+
+## Part 2 - gRPC, Task 2: Restarts
+
+### Storage and recovery
+
+The gRPC broker now stores each accepted topic history in its own JSON file below `<storage-directory>/topics/`. The default storage directory is `grpc-data/`; set another location with the Broker's second command-line argument or `GRPC_BROKER_STORAGE_DIR`. This store is separate from the HTTP broker's `data/` directory. Topic names are converted to lowercase SHA-256 filenames, so topic content cannot become a path or escape the storage directory.
+
+Each JSON message retains `id`, `topic`, `sender`, `body`, and `time`. The timestamp is written as the protobuf JSON RFC 3339 string, preserving the original UTC timestamp value and nanosecond precision; it is restored with the protobuf JSON parser. Startup creates the topic directory, removes and logs leftover `*.tmp` files, validates each committed history and its hashed filename, then restores every message, topic count, and highest ID before Kestrel starts accepting RPC calls. Newly connected subscribers still receive only messages published after they subscribe, not restored history.
+
+For each publication, while holding that topic's lock, the broker prepares a complete replacement history, writes it to a uniquely named temporary file in the same directory, flushes it to disk, and closes it. It atomically replaces an existing JSON file or moves the completed file into place for a new topic. Only after persistence succeeds does the broker update memory and enqueue the FIFO delivery batch. A persistence failure is logged and returns gRPC `Unavailable`; it does not consume an ID, update accepted history, or deliver that message. Invalid or corrupted committed JSON is logged and prevents startup instead of being overwritten.
+
+### Manual demonstration
+
+From the `lab4` directory, build and start the broker with a dedicated gRPC store:
+
+```powershell
+dotnet restore MessageBroker.sln
+dotnet build MessageBroker.sln
+dotnet run --project Grpc/Broker -- http://localhost:5000 .\grpc-demo-data
+```
+
+In separate terminals, start two publishers and send two messages to `grades`:
+
+```powershell
+dotnet run --project Grpc/Publisher -- http://localhost:5000 grades teacher
+dotnet run --project Grpc/Publisher -- http://localhost:5000 grades assistant
+```
+
+Enter `grade one` in the teacher publisher and `grade two` in the assistant publisher; the returned IDs should be 1 and 2. In another publisher terminal, publish to a different topic:
+
+```powershell
+dotnet run --project Grpc/Publisher -- http://localhost:5000 news editor
+```
+
+Enter `news one`; its ID should be 1. List counts through the generated client and inspect the persisted JSON files:
+
+```powershell
+dotnet run --project Grpc/IntegrationTests -- --list-topics http://localhost:5000
+Get-ChildItem .\grpc-demo-data\topics\*.json | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json | Format-Table id,topic,sender,body,time }
+```
+
+Expected counts are `grades: 2` and `news: 1`. Capture the accepted IDs, counts, and stored message fields/timestamps. In the broker terminal, type `exit` for a normal shutdown, then restart with the same address and storage directory:
+
+```powershell
+dotnet run --project Grpc/Broker -- http://localhost:5000 .\grpc-demo-data
+```
+
+Run `--list-topics` again; both counts should be restored. Publish `grade three after restart` to `grades` and `news two after restart` to `news`; the returned IDs should be 3 and 2 respectively. Capture the restored counts and continued IDs.
+
+To demonstrate forced process termination after completed acknowledgements, publish one more message and confirm its successful ID first. Find the process using the selected gRPC storage path, inspect its ID, then terminate only that broker process:
+
+```powershell
+$brokerProcess = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'GrpcBroker\.dll|Grpc[/\\]Broker' -and $_.CommandLine -match 'grpc-demo-data' } | Select-Object -First 1
+$brokerProcess | Select-Object ProcessId,CommandLine
+Stop-Process -Id $brokerProcess.ProcessId -Force
+```
+
+Restart the broker with the same command. `ListTopics` and the JSON files should still contain the acknowledged message; the next publish should use the following ID. This is a forced process termination after a completed commit, not a claim that the process was killed during an active file write.
+
+### Restart and failure tests
+
+Run the dedicated generated-client restart suite after building:
+
+```powershell
+./tests/Grpc.Restarts.Tests.ps1
+```
+
+It uses an isolated port and temporary storage. It covers normal restart, restored fields and timestamps, independent ID continuation, forced termination after acknowledged publications, incomplete-temp cleanup while preserving the original committed file, concurrent persisted publishing, a deterministic storage failure and retry, delivery of only the committed retry, and corrupted committed data refusing startup. The incomplete-write case is an explicit simulation: the test places a partial `.tmp` file beside a valid committed file, restarts the broker, and checks that the temp is removed and committed bytes are unchanged. It does not kill the broker during an active write.

@@ -13,7 +13,8 @@ $port = ([Net.IPEndPoint]$portListener.LocalEndpoint).Port
 $portListener.Stop()
 $address = "http://127.0.0.1:$port"
 $tempDirectory = Join-Path ([IO.Path]::GetTempPath()) "lab4-grpc-tests-$([guid]::NewGuid().ToString('N'))"
-New-Item -ItemType Directory -Path $tempDirectory | Out-Null
+$storageDirectory = Join-Path $tempDirectory 'store'
+New-Item -ItemType Directory -Path $storageDirectory -Force | Out-Null
 $brokerOutput = Join-Path $tempDirectory 'broker.log'
 $testOutput = Join-Path $tempDirectory 'test.log'
 $testError = Join-Path $tempDirectory 'test-error.log'
@@ -31,6 +32,7 @@ try {
     $brokerStartInfo.RedirectStandardError = $true
     $brokerStartInfo.ArgumentList.Add($brokerDll)
     $brokerStartInfo.ArgumentList.Add($address)
+    $brokerStartInfo.ArgumentList.Add($storageDirectory)
     $brokerProcess = [Diagnostics.Process]::new()
     $brokerProcess.StartInfo = $brokerStartInfo
     [void]$brokerProcess.Start()
