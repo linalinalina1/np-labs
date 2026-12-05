@@ -1,0 +1,17 @@
+[
+  {
+    "token": "teacher-token",
+    "name": "teacher",
+    "topics": ["grades"]
+  },
+  {
+    "token": "ana-token",
+    "name": "Ana",
+    "topics": ["news"]
+  },
+  {
+    "token": "admin-token",
+    "name": "admin",
+    "topics": ["grades", "news"]
+  }
+]

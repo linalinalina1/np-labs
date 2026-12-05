@@ -20,7 +20,22 @@ internal static class Program
 		var storageDirectory = args.ElementAtOrDefault(1)
 			?? Environment.GetEnvironmentVariable("BROKER_STORAGE_DIR")
 			?? "data";
-		var broker = new BrokerServer(Path.GetFullPath(storageDirectory));
+		var tokenFile = args.ElementAtOrDefault(2)
+			?? Environment.GetEnvironmentVariable("BROKER_TOKENS_FILE")
+			?? "tokens.json";
+		IReadOnlyDictionary<string, PublisherCredential> publishers;
+		try
+		{
+			publishers = BrokerServer.LoadPublisherCredentials(Path.GetFullPath(tokenFile));
+		}
+		catch (Exception exception)
+		{
+			BrokerLog.Write("configuration", "-", "-", "-", $"token configuration failed {exception.GetType().Name}");
+			Console.Error.WriteLine($"Could not load publisher token configuration: {exception.Message}");
+			return;
+		}
+
+		var broker = new BrokerServer(Path.GetFullPath(storageDirectory), publishers);
 		try
 		{
 			broker.LoadPersistentData();
@@ -95,11 +110,98 @@ internal sealed class BrokerServer
 	private readonly Dictionary<string, TopicState> _topics = new(StringComparer.Ordinal);
 	private readonly string _storageDirectory;
 	private readonly string _topicsDirectory;
+	private readonly IReadOnlyDictionary<string, PublisherCredential> _publishers;
 
-	public BrokerServer(string storageDirectory)
+	public BrokerServer(string storageDirectory, IReadOnlyDictionary<string, PublisherCredential> publishers)
 	{
 		_storageDirectory = storageDirectory;
 		_topicsDirectory = Path.Combine(storageDirectory, "topics");
+		_publishers = publishers;
+	}
+
+	public static IReadOnlyDictionary<string, PublisherCredential> LoadPublisherCredentials(string tokenFile)
+	{
+		if (!File.Exists(tokenFile))
+		{
+			throw new FileNotFoundException("The configured token file does not exist.", tokenFile);
+		}
+
+		List<PublisherCredential>? entries;
+		try
+		{
+			entries = JsonSerializer.Deserialize<List<PublisherCredential>>(File.ReadAllBytes(tokenFile), JsonOptions);
+		}
+		catch (JsonException exception)
+		{
+			throw new InvalidDataException("The token file must contain a valid JSON array of publisher entries.", exception);
+		}
+
+		if (entries is null || entries.Count == 0)
+		{
+			throw new InvalidDataException("The token file must contain at least one publisher entry.");
+		}
+
+		var publishers = new Dictionary<string, PublisherCredential>(StringComparer.Ordinal);
+		foreach (var entry in entries)
+		{
+			if (entry is null || !IsValidBearerToken(entry.Token)
+				|| string.IsNullOrWhiteSpace(entry.Name)
+				|| entry.Name != entry.Name.Trim()
+				|| entry.Topics is null || entry.Topics.Count == 0
+				|| entry.Topics.Any(topic => !IsValidTopicName(topic))
+				|| entry.Topics.Distinct(StringComparer.Ordinal).Count() != entry.Topics.Count)
+			{
+				throw new InvalidDataException("Every publisher entry needs a valid token, name, and unique non-empty topic list.");
+			}
+
+			if (!publishers.TryAdd(entry.Token!, entry))
+			{
+				throw new InvalidDataException("The token file contains duplicate tokens.");
+			}
+		}
+
+		return publishers;
+	}
+
+	private static bool IsValidBearerToken(string? token)
+	{
+		if (string.IsNullOrEmpty(token))
+		{
+			return false;
+		}
+
+		var paddingStarted = false;
+		var hasTokenCharacter = false;
+		foreach (var character in token)
+		{
+			if (character == '=')
+			{
+				if (!hasTokenCharacter)
+				{
+					return false;
+				}
+
+				paddingStarted = true;
+				continue;
+			}
+
+			if (paddingStarted || !(char.IsAsciiLetterOrDigit(character) || "-._~+/".Contains(character)))
+			{
+				return false;
+			}
+
+			hasTokenCharacter = true;
+		}
+
+		return hasTokenCharacter;
+	}
+
+	private static bool IsValidTopicName(string? topic)
+	{
+		return !string.IsNullOrWhiteSpace(topic)
+			&& topic == topic.Trim()
+			&& !topic.Contains('/')
+			&& topic.Length <= 128;
 	}
 
 	public void LoadPersistentData()
@@ -207,6 +309,28 @@ internal sealed class BrokerServer
 
 			if (context.Request.HttpMethod == "POST" && segments[2] == "messages")
 			{
+				var authorization = context.Request.Headers["Authorization"];
+				var credentialParts = authorization?.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+				if (credentialParts is not { Length: 2 }
+					|| !string.Equals(credentialParts[0], "Bearer", StringComparison.OrdinalIgnoreCase)
+					|| !_publishers.TryGetValue(credentialParts[1], out var publisher))
+				{
+					BrokerLog.Write("authentication", client, topicName, messageId, "rejected invalid credentials");
+					await WriteUnauthorizedAsync(context.Response, "A valid Bearer token is required.");
+					result = "401 unauthorized";
+					return;
+				}
+
+				if (!publisher.Topics!.Contains(topicName, StringComparer.Ordinal))
+				{
+					BrokerLog.Write("authorization", client, topicName, messageId, "rejected forbidden topic");
+					await WriteErrorAsync(context.Response, HttpStatusCode.Forbidden, "The publisher is not authorized for this topic.");
+					result = "403 forbidden topic";
+					return;
+				}
+
+				BrokerLog.Write("authorization", client, topicName, messageId, "authenticated and authorized");
+
 				if (context.Request.ContentLength64 > 1_048_576)
 				{
 					await WriteErrorAsync(context.Response, HttpStatusCode.RequestEntityTooLarge, "Request body is too large.");
@@ -230,6 +354,14 @@ internal sealed class BrokerServer
 				{
 					await WriteErrorAsync(context.Response, HttpStatusCode.BadRequest, "Both sender and body are required.");
 					result = "400 invalid message";
+					return;
+				}
+
+				if (!string.Equals(request.Sender, publisher.Name, StringComparison.Ordinal))
+				{
+					BrokerLog.Write("authorization", client, topicName, messageId, "rejected sender impersonation");
+					await WriteErrorAsync(context.Response, HttpStatusCode.Forbidden, "The sender must match the authenticated publisher.");
+					result = "403 sender impersonation";
 					return;
 				}
 
@@ -461,6 +593,12 @@ internal sealed class BrokerServer
 		await WriteJsonAsync(response, status, new { error });
 	}
 
+	private static async Task WriteUnauthorizedAsync(HttpListenerResponse response, string error)
+	{
+		response.Headers[HttpResponseHeader.WwwAuthenticate] = "Bearer";
+		await WriteErrorAsync(response, HttpStatusCode.Unauthorized, error);
+	}
+
 	private static async Task WriteJsonAsync(HttpListenerResponse response, HttpStatusCode status, object value)
 	{
 		var bytes = JsonSerializer.SerializeToUtf8Bytes(value);
@@ -470,6 +608,18 @@ internal sealed class BrokerServer
 		await response.OutputStream.WriteAsync(bytes);
 		response.Close();
 	}
+}
+
+internal sealed class PublisherCredential
+{
+	[JsonPropertyName("token")]
+	public string? Token { get; init; }
+
+	[JsonPropertyName("name")]
+	public string? Name { get; init; }
+
+	[JsonPropertyName("topics")]
+	public List<string>? Topics { get; init; }
 }
 
 internal sealed class TopicState

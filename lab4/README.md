@@ -1,6 +1,6 @@
 # Laboratory Work 4: A Message Broker
 
-Part 1 (HTTP), Tasks 1 and 2. The broker keeps accepted messages in memory and on disk while it is running. It does not implement authentication or gRPC.
+Part 1 (HTTP), Tasks 1, 2, and 3. The broker keeps accepted messages in memory and on disk while it is running. Publishing uses configured bearer-token authentication and topic authorization. No gRPC is implemented.
 
 ## Architecture
 
@@ -25,16 +25,17 @@ From this directory:
 
 ```powershell
 dotnet build MessageBroker.sln
-dotnet run --project Broker -- http://localhost:8080/
+Copy-Item .\tokens.example.json .\tokens.json
+dotnet run --project Broker -- http://localhost:8080/ .\data .\tokens.json
 ```
 
-The broker defaults to `http://localhost:8080/`. Pass another listener prefix as the first broker argument, or set `BROKER_URL`, for example `http://localhost:9090/`. Use `http://+:8080/` to listen on all host names/interfaces for local-network access. Storage defaults to `data/` relative to the broker's current working directory. Configure it with the optional second argument or `BROKER_STORAGE_DIR`. Stop the broker with Ctrl+C or type `exit` in its console.
+The broker defaults to `http://localhost:8080/`. Pass another listener prefix as the first broker argument, or set `BROKER_URL`, for example `http://localhost:9090/`. Use `http://+:8080/` to listen on all host names/interfaces for local-network access. Storage defaults to `data/` relative to the broker's current working directory. Configure it with the optional second argument or `BROKER_STORAGE_DIR`. The required token file is the third argument or `BROKER_TOKENS_FILE`; the default path is `tokens.json`, and startup fails if it is missing or invalid. Stop the broker with Ctrl+C or type `exit` in its console.
 
 In separate terminals, start a subscriber and publisher:
 
 ```powershell
 dotnet run --project Subscriber -- http://localhost:8080 grades
-dotnet run --project Publisher -- http://localhost:8080 grades teacher
+dotnet run --project Publisher -- http://localhost:8080 grades teacher teacher-token
 ```
 
 Type a line in the publisher and press Enter. The publisher prints the HTTP status, returned ID, result, and response JSON. The subscriber prints, for example:
@@ -61,7 +62,7 @@ New-NetFirewallRule -DisplayName "Lab 4 message broker" -Direction Inbound -Prot
 Start the broker listening on all interfaces:
 
 ```powershell
-dotnet run --project Broker -- http://+:8080/
+dotnet run --project Broker -- http://+:8080/ .\data .\tokens.json
 ```
 
 Find the broker computer's LAN IPv4 address with `ipconfig`. On both computers, substitute that address in the commands below. Start two subscribers, each in a separate terminal (they may be on either computer):
@@ -74,8 +75,8 @@ dotnet run --project Subscriber -- http://192.168.1.25:8080 grades
 Start two publishers in separate terminals, using distinct sender names:
 
 ```powershell
-dotnet run --project Publisher -- http://192.168.1.25:8080 grades teacher
-dotnet run --project Publisher -- http://192.168.1.25:8080 grades assistant
+dotnet run --project Publisher -- http://192.168.1.25:8080 grades teacher teacher-token
+dotnet run --project Publisher -- http://192.168.1.25:8080 grades admin admin-token
 ```
 
 Replace `192.168.1.25` with the actual broker address. Both subscribers receive each message accepted while they are connected, in the same per-topic order. Windows firewall policy or network isolation may also need to permit inbound TCP port 8080.
@@ -108,13 +109,13 @@ Run the following from the project directory. Keep the broker's storage path the
 
 ```powershell
 dotnet build MessageBroker.sln
-dotnet run --project Broker -- http://localhost:8080/ .\demo-data
+dotnet run --project Broker -- http://localhost:8080/ .\demo-data .\tokens.json
 ```
 
 2. In Terminal 2, publish two messages to `grades`:
 
 ```powershell
-dotnet run --project Publisher -- http://localhost:8080 grades teacher
+dotnet run --project Publisher -- http://localhost:8080 grades teacher teacher-token
 ```
 
 Enter `grade one` and `grade two`. Each response should be `HTTP 202 Accepted`, with IDs `1` and `2`.
@@ -122,7 +123,8 @@ Enter `grade one` and `grade two`. Each response should be `HTTP 202 Accepted`, 
 3. In Terminal 3, publish a message to another topic and inspect counts and stored files:
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri http://localhost:8080/topics/news/messages -ContentType 'application/json' -Body '{"sender":"editor","body":"news one"}'
+$headers = @{ Authorization = 'Bearer admin-token' }
+Invoke-RestMethod -Method Post -Uri http://localhost:8080/topics/news/messages -Headers $headers -ContentType 'application/json' -Body '{"sender":"admin","body":"news one"}'
 Invoke-RestMethod http://localhost:8080/topics
 Get-ChildItem .\demo-data\topics\*.json | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json | Format-Table id,topic,sender,body,time }
 ```
@@ -132,7 +134,7 @@ Capture a screenshot showing the accepted IDs, topic counts (`grades: 2`, `news:
 4. Stop the broker normally by typing `exit` in Terminal 1. Start it again with the same address and storage directory:
 
 ```powershell
-dotnet run --project Broker -- http://localhost:8080/ .\demo-data
+dotnet run --project Broker -- http://localhost:8080/ .\demo-data .\tokens.json
 ```
 
 `GET /topics` should still show `grades: 2` and `news: 1`. Publish another `grades` message; its ID should be `3`. Publish to `news`; its ID should be `2`. Capture a screenshot showing restored counts and continued IDs.
@@ -148,12 +150,13 @@ Restart the broker with the same command and storage path. The acknowledged mess
 
 ### Integration tests
 
-Run both scripts after building:
+Run all three scripts after building:
 
 ```powershell
 dotnet build MessageBroker.sln
 ./tests/Integration.Tests.ps1
 ./tests/Restarts.Tests.ps1
+./tests/Strangers.Tests.ps1
 ```
 
 The Task 1 suite uses an isolated temporary storage directory. The Task 2 suite checks persistence, normal restart, restored topic sizes, independent continued IDs, offline publishing, forced termination after acknowledgement, concurrent commits, and failed persistence. It simulates an interrupted write by placing an incomplete temporary file beside a valid committed file, then verifies startup removes the temp file and leaves the committed bytes unchanged. This simulation is distinct from the actual forced-process-termination test; the suite does not kill the broker during a live file write.
@@ -163,7 +166,82 @@ Expected outputs:
 ```text
 PASS: 12 integration checks
 PASS: 12 restart checks
+PASS: 22 strangers checks
 ```
 
 ## Task 1 tests
 The Task 1 script launches a broker on a temporary local port and two actual subscriber processes. It verifies a basic publish/stream exchange, simultaneous publisher requests and contiguous unique IDs, matching order at two subscribers, topic isolation, independent topic IDs, publishing without subscribers, subscriber disconnect behavior, prompt accepted responses, topic sizes, malformed requests, and broker request/delivery logs. It cleans up its processes and temporary output on completion. Run it with `./tests/Integration.Tests.ps1` as shown above.
+
+## Part 1 - Task 3: Strangers
+
+### Authentication and authorization
+
+Authentication proves which configured publisher is making a request: every `POST /topics/{topic}/messages` request must include `Authorization: Bearer <token>`. Authorization then checks whether that publisher's configured topic list includes the requested topic. The `sender` in the unchanged JSON message must exactly match the authenticated publisher name; otherwise the request is rejected with `403 Forbidden`.
+
+The broker reads a JSON array at startup. Each entry contains a unique token, publisher name, and one or more authorized topic names. `tokens.example.json` contains demonstration credentials. Copy it to the ignored local file `tokens.json`, then provide that path as the third broker argument or through `BROKER_TOKENS_FILE`. A missing, malformed, duplicate-token, or otherwise invalid configuration stops startup; authentication is never silently disabled.
+
+```json
+[
+	{ "token": "teacher-token", "name": "teacher", "topics": ["grades"] },
+	{ "token": "ana-token", "name": "Ana", "topics": ["news"] },
+	{ "token": "admin-token", "name": "admin", "topics": ["grades", "news"] }
+]
+```
+
+`202 Accepted` means the authorized message was persisted and queued for delivery. `401 Unauthorized` means the Bearer credentials are missing or invalid; each such response includes `WWW-Authenticate: Bearer`. `403 Forbidden` means the token is valid but the publisher is not allowed on that topic, or the request attempts to impersonate another sender. Rejected publications do not create topics, consume IDs, update storage, or reach subscribers. `GET /topics` and `GET /topics/{topic}/stream` remain public.
+
+### Manual demonstration
+
+Use separate terminals from the `lab4` directory. First create the local credential file and start the broker with isolated demo storage:
+
+```powershell
+Copy-Item .\tokens.example.json .\tokens.json
+dotnet run --project Broker -- http://localhost:8080/ .\strangers-demo-data .\tokens.json
+```
+
+Start a subscriber in another terminal, then publish as the authorized teacher:
+
+```powershell
+dotnet run --project Subscriber -- http://localhost:8080 grades
+dotnet run --project Publisher -- http://localhost:8080 grades teacher teacher-token
+```
+
+Type `grade one` in the Publisher. Capture the `HTTP 202 Accepted` result, returned ID, and the subscriber's matching message. Run a second Publisher using `ana-token` on `news`, and an admin Publisher on each topic:
+
+```powershell
+dotnet run --project Publisher -- http://localhost:8080 news Ana ana-token
+dotnet run --project Publisher -- http://localhost:8080 grades admin admin-token
+dotnet run --project Publisher -- http://localhost:8080 news admin admin-token
+```
+
+Demonstrate authorization failure by trying the teacher's valid token on `news`. The sender must still match the token identity, so use `teacher`:
+
+```powershell
+dotnet run --project Publisher -- http://localhost:8080 news teacher teacher-token
+```
+
+The Publisher remains interactive and displays `HTTP 403 Forbidden`. To inspect public topic counts and directly inspect the required challenge header for a request with no token, run:
+
+```powershell
+Invoke-RestMethod http://localhost:8080/topics
+$client = [System.Net.Http.HttpClient]::new()
+$content = [System.Net.Http.StringContent]::new('{"sender":"teacher","body":"missing credential"}', [Text.Encoding]::UTF8, 'application/json')
+$response = $client.PostAsync('http://localhost:8080/topics/grades/messages', $content).GetAwaiter().GetResult()
+$response.StatusCode
+$response.Headers.WwwAuthenticate
+$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+$response.Dispose(); $content.Dispose(); $client.Dispose()
+```
+
+The response should show `Unauthorized` and `Bearer`. Capture screenshots of the broker startup/configuration, subscriber and accepted publication, the `403` Publisher result, and the `401` status with its `WWW-Authenticate` header. These show successful authentication, topic authorization, and rejection without exposing any token in broker logs.
+
+Run the complete verification from PowerShell:
+
+```powershell
+dotnet build MessageBroker.sln
+./tests/Integration.Tests.ps1
+./tests/Restarts.Tests.ps1
+./tests/Strangers.Tests.ps1
+```
+
+The scripts create isolated temporary storage and token configurations and remove them when finished. Demonstration tokens and plain HTTP are for this laboratory only; they are not production security. Use TLS and an appropriately managed credential system for a real deployment.

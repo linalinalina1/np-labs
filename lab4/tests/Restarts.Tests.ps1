@@ -12,6 +12,13 @@ $tempDirectory = Join-Path ([IO.Path]::GetTempPath()) "lab4-restarts-$([guid]::N
 $storageDirectory = Join-Path $tempDirectory 'store'
 $corruptDirectory = Join-Path $tempDirectory 'corrupt-store'
 New-Item -ItemType Directory -Path $storageDirectory | Out-Null
+$tokenFile = Join-Path $tempDirectory 'tokens.json'
+$tokenMap = @{ teacher = 'teacher-token'; admin = 'admin-token' }
+$tokenConfiguration = @(
+    @{ token = 'teacher-token'; name = 'teacher'; topics = @('grades') }
+    @{ token = 'admin-token'; name = 'admin'; topics = @('grades', 'news', 'offline', 'blocked') }
+)
+$tokenConfiguration | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tokenFile -Encoding utf8
 $http = [System.Net.Http.HttpClient]::new()
 
 function Assert-True([bool]$condition, [string]$message) {
@@ -38,6 +45,7 @@ function Start-Broker([string]$storage) {
     $startInfo.ArgumentList.Add($brokerDll)
     $startInfo.ArgumentList.Add("$baseUrl/")
     $startInfo.ArgumentList.Add($storage)
+    $startInfo.ArgumentList.Add($tokenFile)
 
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
@@ -79,15 +87,18 @@ function Publish([string]$topic, [string]$sender, [string]$body) {
     $url = "$baseUrl/topics/$([uri]::EscapeDataString($topic))/messages"
     $json = ConvertTo-Json -Compress -InputObject @{ sender = $sender; body = $body }
     $content = [System.Net.Http.StringContent]::new($json, [Text.Encoding]::UTF8, 'application/json')
+    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, $url)
+    $request.Content = $content
+    $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $tokenMap[$sender])
     try {
-        $response = $http.PostAsync($url, $content).GetAwaiter().GetResult()
+        $response = $http.SendAsync($request).GetAwaiter().GetResult()
         try {
             $responseText = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
             $message = $null
             try { $message = $responseText | ConvertFrom-Json } catch { }
             return [pscustomobject]@{ Status = [int]$response.StatusCode; Message = $message; Body = $responseText }
         } finally { $response.Dispose() }
-    } finally { $content.Dispose() }
+    } finally { $request.Dispose(); $content.Dispose() }
 }
 
 function Get-Topics {
@@ -125,8 +136,8 @@ try {
     # Persist independent topic histories, including messages published offline.
     $gradesOne = Publish 'grades' 'teacher' 'grade-one'
     $gradesTwo = Publish 'grades' 'teacher' 'grade-two'
-    $newsOne = Publish 'news' 'editor' 'news-one'
-    $offlineOne = Publish 'offline' 'sender' 'no-subscriber'
+    $newsOne = Publish 'news' 'admin' 'news-one'
+    $offlineOne = Publish 'offline' 'admin' 'no-subscriber'
     Assert-True ($gradesOne.Status -eq 202 -and $gradesTwo.Status -eq 202 -and $newsOne.Status -eq 202 -and $offlineOne.Status -eq 202) 'several messages are accepted without subscribers'
     Assert-True ((Read-Messages 'grades').Count -eq 2 -and (Read-Messages 'news').Count -eq 1 -and (Read-Messages 'offline').Count -eq 1) 'each topic has a separate persisted JSON history'
     $originalGrades = @(Read-Messages 'grades')
@@ -140,7 +151,7 @@ try {
     $restoredGrades = @(Read-Messages 'grades')
     Assert-True ($restoredGrades[0].body -eq $originalGrades[0].body -and $restoredGrades[0].time -eq $originalGrades[0].time) 'restored history preserves body and original timestamp'
     $gradesThree = Publish 'grades' 'teacher' 'grade-three'
-    $newsTwo = Publish 'news' 'editor' 'news-two'
+    $newsTwo = Publish 'news' 'admin' 'news-two'
     Assert-True ($gradesThree.Status -eq 202 -and $gradesThree.Message.id -eq 3 -and $newsTwo.Status -eq 202 -and $newsTwo.Message.id -eq 2) 'IDs continue independently from each topic highest ID'
 
     # Kill the process forcibly after acknowledged messages, then restore them.
@@ -167,9 +178,10 @@ try {
     # Two concurrent publishers commit ordered snapshots without losing IDs or messages.
     $publishUrl = "$baseUrl/topics/grades/messages"
     $jobs = @(
-        (Start-Job -ArgumentList $publishUrl, 'publisher-A', 'A' -ScriptBlock {
-            param($url, $sender, $prefix)
+        (Start-Job -ArgumentList $publishUrl, 'admin', 'A', $tokenMap['admin'] -ScriptBlock {
+            param($url, $sender, $prefix, $token)
             $client = [System.Net.Http.HttpClient]::new()
+            $client.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $token)
             try {
                 foreach ($number in 1..10) {
                     $body = "$prefix-$number"
@@ -185,9 +197,10 @@ try {
                 }
             } finally { $client.Dispose() }
         }),
-        (Start-Job -ArgumentList $publishUrl, 'publisher-B', 'B' -ScriptBlock {
-            param($url, $sender, $prefix)
+        (Start-Job -ArgumentList $publishUrl, 'admin', 'B', $tokenMap['admin'] -ScriptBlock {
+            param($url, $sender, $prefix, $token)
             $client = [System.Net.Http.HttpClient]::new()
+            $client.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $token)
             try {
                 foreach ($number in 1..10) {
                     $body = "$prefix-$number"
@@ -218,11 +231,11 @@ try {
     # A path collision makes the commit fail deterministically; it must not consume an ID or be acknowledged.
     $blockedPath = Get-TopicFile 'blocked'
     New-Item -ItemType Directory -Path $blockedPath | Out-Null
-    $failedPublish = Publish 'blocked' 'sender' 'must-not-commit'
+    $failedPublish = Publish 'blocked' 'admin' 'must-not-commit'
     Assert-True ($failedPublish.Status -eq 503) 'failed persistence returns a service error instead of 202'
     Assert-True ((Get-TopicSize 'blocked') -eq 0) 'failed persistence does not add the message to in-memory state'
     Remove-Item -LiteralPath $blockedPath -Force
-    $retry = Publish 'blocked' 'sender' 'first-committed-message'
+    $retry = Publish 'blocked' 'admin' 'first-committed-message'
     Assert-True ($retry.Status -eq 202 -and $retry.Message.id -eq 1 -and (Read-Messages 'blocked').Count -eq 1) 'failed persistence does not consume an ID or create a history entry'
 
     $finalLogs = Stop-Broker $broker

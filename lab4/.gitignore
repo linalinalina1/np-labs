@@ -2,5 +2,13 @@
 **/obj/
 /data/
 /demo-data/
+/strangers-demo-data/
+/tokens.json
+/tokens.local.json
+/tokens.*.local.json
+*.tmp
 **/*.json.*.tmp
+/test-artifacts/
+/tests/artifacts/
+/tests/TestResults/
 /demo-task2/

@@ -12,6 +12,13 @@ $baseUrl = "http://localhost:$port"
 $listenerPrefix = "$baseUrl/"
 $tempDirectory = Join-Path ([IO.Path]::GetTempPath()) "lab4-broker-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $tempDirectory | Out-Null
+$tokenFile = Join-Path $tempDirectory 'tokens.json'
+$tokenMap = @{ teacher = 'teacher-token'; admin = 'admin-token' }
+$tokenConfiguration = @(
+    @{ token = 'teacher-token'; name = 'teacher'; topics = @('grades') }
+    @{ token = 'admin-token'; name = 'admin'; topics = @('grades', 'math', 'idle', 'disconnect') }
+)
+$tokenConfiguration | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tokenFile -Encoding utf8
 $brokerOutput = Join-Path $tempDirectory 'broker.log'
 $brokerErrors = Join-Path $tempDirectory 'broker-errors.log'
 $http = [System.Net.Http.HttpClient]::new()
@@ -65,9 +72,12 @@ function Publish([string]$topic, [string]$sender, [string]$body) {
     $url = "$baseUrl/topics/$([uri]::EscapeDataString($topic))/messages"
     $json = ConvertTo-Json -Compress -InputObject @{ sender = $sender; body = $body }
     $content = [System.Net.Http.StringContent]::new($json, [Text.Encoding]::UTF8, 'application/json')
+    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, $url)
+    $request.Content = $content
+    $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $tokenMap[$sender])
     $timer = [Diagnostics.Stopwatch]::StartNew()
     try {
-        $response = $http.PostAsync($url, $content).GetAwaiter().GetResult()
+        $response = $http.SendAsync($request).GetAwaiter().GetResult()
         try {
             $responseText = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
             return [pscustomobject]@{
@@ -77,11 +87,11 @@ function Publish([string]$topic, [string]$sender, [string]$body) {
                 ElapsedMilliseconds = $timer.ElapsedMilliseconds
             }
         } finally { $response.Dispose() }
-    } finally { $content.Dispose() }
+    } finally { $request.Dispose(); $content.Dispose() }
 }
 
 try {
-    $brokerProcess = Start-Process -FilePath dotnet -ArgumentList @($brokerDll, $listenerPrefix, $tempDirectory) -PassThru -RedirectStandardOutput $brokerOutput -RedirectStandardError $brokerErrors -WindowStyle Hidden
+    $brokerProcess = Start-Process -FilePath dotnet -ArgumentList @($brokerDll, $listenerPrefix, $tempDirectory, $tokenFile) -PassThru -RedirectStandardOutput $brokerOutput -RedirectStandardError $brokerErrors -WindowStyle Hidden
     Wait-For {
         try {
             $response = $http.GetAsync("$baseUrl/topics").GetAwaiter().GetResult()
@@ -111,9 +121,10 @@ try {
     Wait-ForStreamCount 'grades' 2
     $publishUrl = "$baseUrl/topics/grades/messages"
     $jobs = @(
-        (Start-Job -ArgumentList $publishUrl, 'publisher-A', 'A' -ScriptBlock {
-            param($url, $sender, $prefix)
+        (Start-Job -ArgumentList $publishUrl, 'admin', 'A', $tokenMap['admin'] -ScriptBlock {
+            param($url, $sender, $prefix, $token)
             $client = [System.Net.Http.HttpClient]::new()
+            $client.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $token)
             try {
                 foreach ($number in 1..20) {
                     $body = "$prefix-$number"
@@ -129,9 +140,10 @@ try {
                 }
             } finally { $client.Dispose() }
         }),
-        (Start-Job -ArgumentList $publishUrl, 'publisher-B', 'B' -ScriptBlock {
-            param($url, $sender, $prefix)
+        (Start-Job -ArgumentList $publishUrl, 'admin', 'B', $tokenMap['admin'] -ScriptBlock {
+            param($url, $sender, $prefix, $token)
             $client = [System.Net.Http.HttpClient]::new()
+            $client.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $token)
             try {
                 foreach ($number in 1..20) {
                     $body = "$prefix-$number"
@@ -167,10 +179,10 @@ try {
     # Topic IDs are independent, and subscribers only receive their own topic.
     $mathSubscriber = Start-Subscriber 'math' 'math-a'
     Wait-ForStreamCount 'math' 1
-    $math = Publish 'math' 'tutor' 'math-only'
+    $math = Publish 'math' 'admin' 'math-only'
     Assert-True ($math.Status -eq 202 -and $math.Message.id -eq 1) 'a different topic starts its IDs at 1'
     $mathLines = @(Wait-ForOutputCount $mathSubscriber.Output 'math' 1)
-    Assert-True ($mathLines[0] -eq '[math] tutor: math-only') 'math subscriber receives its topic message'
+    Assert-True ($mathLines[0] -eq '[math] admin: math-only') 'math subscriber receives its topic message'
     $gradeExtra = Publish 'grades' 'teacher' 'grades-only'
     Assert-True ($gradeExtra.Status -eq 202) 'grades publication remains available'
     Wait-ForOutputCount $gradesA.Output 'grades' 42 | Out-Null
@@ -178,25 +190,25 @@ try {
     Assert-True ($mathLines.Count -eq 1) 'math subscriber does not receive grades messages'
 
     # Publishing without subscribers still accepts and stores the message.
-    $idle = Publish 'idle' 'offline-teacher' 'nobody-listening'
+    $idle = Publish 'idle' 'admin' 'nobody-listening'
     Assert-True ($idle.Status -eq 202 -and $idle.Message.id -eq 1 -and $idle.ElapsedMilliseconds -lt 2000) 'publishing with no subscribers is accepted promptly'
 
     # Disconnect one subscriber while its peer remains connected.
     $disconnectA = Start-Subscriber 'disconnect' 'disconnect-a'
     $disconnectB = Start-Subscriber 'disconnect' 'disconnect-b'
     Wait-ForStreamCount 'disconnect' 2
-    $firstDisconnect = Publish 'disconnect' 'sender' 'before-close'
+    $firstDisconnect = Publish 'disconnect' 'admin' 'before-close'
     Assert-True ($firstDisconnect.Status -eq 202) 'disconnect test initial publish succeeds'
     Wait-ForOutputCount $disconnectA.Output 'disconnect' 1 | Out-Null
     Wait-ForOutputCount $disconnectB.Output 'disconnect' 1 | Out-Null
     Stop-Process -Id $disconnectA.Process.Id -Force
     $disconnectA.Process.WaitForExit()
     foreach ($number in 2..3) {
-        $result = Publish 'disconnect' 'sender' "after-close-$number"
+        $result = Publish 'disconnect' 'admin' "after-close-$number"
         Assert-True ($result.Status -eq 202) "publish $number succeeds after one subscriber disconnects"
     }
     $disconnectBLines = Wait-ForOutputCount $disconnectB.Output 'disconnect' 3
-    Assert-True (($disconnectBLines -join "`n") -eq "[disconnect] sender: before-close`n[disconnect] sender: after-close-2`n[disconnect] sender: after-close-3") 'connected subscriber continues receiving in order'
+    Assert-True (($disconnectBLines -join "`n") -eq "[disconnect] admin: before-close`n[disconnect] admin: after-close-2`n[disconnect] admin: after-close-3") 'connected subscriber continues receiving in order'
     Wait-For { (Get-LogText) -match 'delivery client=.*topic=disconnect .*result=failed' } 'failed delivery log for disconnected subscriber'
 
     # Topic sizes and malformed requests.
@@ -211,9 +223,13 @@ try {
 
     $invalidContent = [System.Net.Http.StringContent]::new('{broken', [Text.Encoding]::UTF8, 'application/json')
     try {
-        $invalidResponse = $http.PostAsync("$baseUrl/topics/grades/messages", $invalidContent).GetAwaiter().GetResult()
+        $invalidRequest = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, "$baseUrl/topics/grades/messages")
+        $invalidRequest.Content = $invalidContent
+        $invalidRequest.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $tokenMap['teacher'])
+        $invalidResponse = $http.SendAsync($invalidRequest).GetAwaiter().GetResult()
         Assert-True ([int]$invalidResponse.StatusCode -eq 400) 'malformed JSON returns 400'
         $invalidResponse.Dispose()
+        $invalidRequest.Dispose()
     } finally { $invalidContent.Dispose() }
     $missingResponse = $http.GetAsync("$baseUrl/not-an-endpoint").GetAwaiter().GetResult()
     Assert-True ([int]$missingResponse.StatusCode -eq 404) 'unknown endpoint returns 404'
