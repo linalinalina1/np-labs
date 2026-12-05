@@ -1,6 +1,6 @@
 # Laboratory Work 4: A Message Broker
 
-Part 1 (HTTP), Tasks 1, 2, and 3. The broker keeps accepted messages in memory and on disk while it is running. Publishing uses configured bearer-token authentication and topic authorization. No gRPC is implemented.
+Part 1 (HTTP), Tasks 1, 2, and 3, and Part 2 (gRPC), Task 1. The HTTP broker keeps accepted messages in memory and on disk while it is running and uses configured bearer-token authentication. The independent gRPC broker implements in-memory publish and delivery only; later gRPC tasks such as persistence and authentication are not included.
 
 ## Architecture
 
@@ -8,6 +8,8 @@ Part 1 (HTTP), Tasks 1, 2, and 3. The broker keeps accepted messages in memory a
 - `Publisher` is a console application using `HttpClient`; it reads lines from standard input and publishes JSON messages.
 - `Subscriber` is a console application using `HttpClient` with `ResponseHeadersRead`; it reads newline-delimited JSON from an open HTTP response.
 - There are no external packages or messaging frameworks. JSON uses `System.Text.Json`.
+- `Grpc/Broker`, `Grpc/Publisher`, and `Grpc/Subscriber` are separate .NET 8 applications. They use gRPC over HTTP/2 and the shared `Grpc/Contracts/broker.proto` contract.
+- `Grpc/IntegrationTests` is a generated-client integration helper used by `tests/Grpc.Integration.Tests.ps1`.
 
 The API is:
 
@@ -245,3 +247,118 @@ dotnet build MessageBroker.sln
 ```
 
 The scripts create isolated temporary storage and token configurations and remove them when finished. Demonstration tokens and plain HTTP are for this laboratory only; they are not production security. Use TLS and an appropriately managed credential system for a real deployment.
+
+## Part 2 - gRPC, Task 1: Publish and deliver
+
+### Projects and contract
+
+The gRPC implementation is independent of the HTTP implementation and uses its own port (5000 by default):
+
+```text
+Grpc/
+	Broker/             ASP.NET Core gRPC server (assembly: GrpcBroker)
+	Publisher/          Generated-client console publisher (assembly: GrpcPublisher)
+	Subscriber/         Generated-client console subscriber (assembly: GrpcSubscriber)
+	Contracts/
+		broker.proto      The single shared Protocol Buffers contract
+	IntegrationTests/   Generated-client test and ListTopics helper
+```
+
+Protocol Buffers describes the service and its strongly typed request and response messages in a language-neutral schema. The one `broker.proto` declares `Publish`, server-streaming `Subscribe`, and `ListTopics`, along with the required message fields and a protobuf `Timestamp`. Each application project links that file and uses `Grpc.Tools` at build time to generate client or server C# code; generated classes are not hand-written. The server uses `Grpc.AspNetCore`; clients use `Grpc.Net.Client`; the contract uses `Google.Protobuf`.
+
+`Publish` and `ListTopics` are unary RPCs: each request receives one response. `Subscribe` is a server-streaming RPC: the client makes one request and the server keeps its HTTP/2 response stream open, sending each new topic message. HTTP/2 multiplexes independent RPC streams over one connection and supports the long-lived subscription without polling. The local demonstration uses unencrypted HTTP/2 (h2c); use TLS in production.
+
+The HTTP and gRPC brokers run independently. HTTP Task 1/2/3 remains on port 8080, uses JSON over `HttpListener`, and has durable storage and publisher authentication. This gRPC task uses generated protobuf messages and HTTP/2, has in-memory histories only, and intentionally has no token authentication or REST endpoints. The two servers do not share runtime state.
+
+### Delivery and concurrency
+
+Each gRPC topic has its own lock, next ID, in-memory accepted-message history, subscriber set, and FIFO `Channel` queue. Under the topic lock, `Publish` assigns the next topic-local ID and UTC timestamp, appends the message to history, snapshots current subscribers, and enqueues a delivery batch. It then immediately returns the ID; it does not wait for subscribers to read the message. One background consumer per topic forwards each batch into each subscriber's private channel. Each `Subscribe` handler is the sole writer to its own gRPC response stream. A slow subscriber can accumulate work in its own queue without blocking publication or other subscribers. New subscribers receive only messages published after registration. Cancellation removes the subscriber safely.
+
+The server validates topic and sender names and returns gRPC `InvalidArgument` for invalid requests. RPC request outcomes and each delivery are logged with UTC timestamp, client, topic, message ID, and result. A dash marks fields that do not apply. In-memory history and topic counts reset when the gRPC broker stops; persistence is a later task.
+
+### Build and run
+
+From the `lab4` directory, restore and build the full solution, including the existing HTTP projects:
+
+```powershell
+dotnet restore MessageBroker.sln
+dotnet build MessageBroker.sln
+```
+
+Run the gRPC broker in Terminal 1. It listens on all interfaces at port 5000 by default; pass a different HTTP/2 URL as its first argument to change the address:
+
+```powershell
+dotnet run --project Grpc/Broker -- http://0.0.0.0:5000
+```
+
+For local-only use, `http://localhost:5000` is also suitable. Start two subscribers in separate terminals and two publishers in separate terminals:
+
+```powershell
+dotnet run --project Grpc/Subscriber -- http://localhost:5000 grades
+dotnet run --project Grpc/Subscriber -- http://localhost:5000 grades
+dotnet run --project Grpc/Publisher -- http://localhost:5000 grades teacher
+dotnet run --project Grpc/Publisher -- http://localhost:5000 grades assistant
+```
+
+Enter `Lab 3 grades are online` in one publisher and `review session at 3` in the other. Both subscribers should print both messages in the same order, for example:
+
+```text
+[grades] teacher: Lab 3 grades are online
+[grades] assistant: review session at 3
+```
+
+The publisher prints the returned ID after each accepted unary call. IDs increase independently per topic. Use the generated-client helper to call `ListTopics` on the running broker without adding a REST endpoint:
+
+```powershell
+dotnet run --project Grpc/IntegrationTests -- --list-topics http://localhost:5000
+```
+
+It prints lines such as `grades: 2`. The same helper project is used by the integration suite; its default mode runs the full gRPC checks against the supplied broker address.
+
+### LAN demonstration
+
+On the broker computer, allow inbound TCP port 5000 in Windows Firewall from an elevated PowerShell prompt if required:
+
+```powershell
+New-NetFirewallRule -DisplayName "Lab 4 gRPC broker" -Direction Inbound -Protocol TCP -LocalPort 5000 -Action Allow
+```
+
+Run the server bound to all interfaces:
+
+```powershell
+dotnet run --project Grpc/Broker -- http://0.0.0.0:5000
+```
+
+Find the broker computer's LAN IPv4 address with `ipconfig`. From each publisher/subscriber computer, replace `192.168.1.25` with that address:
+
+```powershell
+dotnet run --project Grpc/Subscriber -- http://192.168.1.25:5000 grades
+dotnet run --project Grpc/Publisher -- http://192.168.1.25:5000 grades teacher
+```
+
+The `Grpc.Net.Client` endpoint uses the same HTTP/2 URL. Network isolation or local firewall policy may also need to allow the connection. Plain HTTP/2 is for this local lab only; configure TLS before exposing a production service.
+
+### Screenshot walkthrough
+
+1. Run `dotnet restore MessageBroker.sln` and `dotnet build MessageBroker.sln`; capture the successful solution build.
+2. Start the gRPC broker on `http://localhost:5000` and capture its HTTP/2 listening message.
+3. Start two `grades` subscribers, then two publishers (`teacher` and `assistant`) in separate terminals.
+4. Publish one distinct line from each publisher. Capture both publisher IDs and verify both subscriber windows show both messages in the same FIFO order.
+5. Run the `--list-topics` command and capture `grades: 2`. Optionally publish to another topic to show its IDs begin independently at 1.
+
+### Integration tests
+
+The gRPC suite chooses an isolated port, starts the standard `GrpcBroker.dll`, and runs `GrpcIntegrationTests.dll`, which uses generated gRPC clients for all three RPCs. It checks connection, publication IDs, streaming delivery and ordering, concurrent publishers, two subscribers, topic isolation, independent IDs, no-subscriber publishing, no historical replay, disconnect handling, prompt publish responses, topic sizes, invalid-request statuses, and broker logs. Processes and temporary test output are cleaned up afterward.
+
+Run all test suites from `lab4` after building:
+
+```powershell
+dotnet restore MessageBroker.sln
+dotnet build MessageBroker.sln
+./tests/Integration.Tests.ps1
+./tests/Restarts.Tests.ps1
+./tests/Strangers.Tests.ps1
+./tests/Grpc.Integration.Tests.ps1
+```
+
+The three HTTP suites continue to verify the existing 46 Part 1 checks. The gRPC suite reports its own results and does not rely on REST endpoints, a temporary build directory, or configured environment variables.
