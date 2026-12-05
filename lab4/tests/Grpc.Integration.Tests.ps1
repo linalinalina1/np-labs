@@ -14,7 +14,13 @@ $portListener.Stop()
 $address = "http://127.0.0.1:$port"
 $tempDirectory = Join-Path ([IO.Path]::GetTempPath()) "lab4-grpc-tests-$([guid]::NewGuid().ToString('N'))"
 $storageDirectory = Join-Path $tempDirectory 'store'
+$tokenFile = Join-Path $tempDirectory 'tokens.json'
 New-Item -ItemType Directory -Path $storageDirectory -Force | Out-Null
+$tokenConfiguration = @(
+    @{ token = 'grpc-integration-admin'; name = 'admin'; topics = @('grades', 'news', 'offline', 'slow') }
+)
+$tokenJson = ConvertTo-Json -InputObject $tokenConfiguration -Depth 4
+[IO.File]::WriteAllText($tokenFile, $tokenJson, [Text.UTF8Encoding]::new($false))
 $brokerOutput = Join-Path $tempDirectory 'broker.log'
 $testOutput = Join-Path $tempDirectory 'test.log'
 $testError = Join-Path $tempDirectory 'test-error.log'
@@ -33,13 +39,14 @@ try {
     $brokerStartInfo.ArgumentList.Add($brokerDll)
     $brokerStartInfo.ArgumentList.Add($address)
     $brokerStartInfo.ArgumentList.Add($storageDirectory)
+    $brokerStartInfo.ArgumentList.Add($tokenFile)
     $brokerProcess = [Diagnostics.Process]::new()
     $brokerProcess.StartInfo = $brokerStartInfo
     [void]$brokerProcess.Start()
     $brokerOutputTask = $brokerProcess.StandardOutput.ReadToEndAsync()
     $brokerErrorTask = $brokerProcess.StandardError.ReadToEndAsync()
 
-    $testProcess = Start-Process -FilePath dotnet -ArgumentList @($testDll, $address) -PassThru -Wait -RedirectStandardOutput $testOutput -RedirectStandardError $testError -WindowStyle Hidden
+    $testProcess = Start-Process -FilePath dotnet -ArgumentList @($testDll, $address, 'grpc-integration-admin') -PassThru -Wait -RedirectStandardOutput $testOutput -RedirectStandardError $testError -WindowStyle Hidden
     $testText = if (Test-Path -LiteralPath $testOutput) { Get-Content -LiteralPath $testOutput -Raw } else { '' }
     $errorText = if (Test-Path -LiteralPath $testError) { Get-Content -LiteralPath $testError -Raw } else { '' }
     if ($testProcess.ExitCode -ne 0) {

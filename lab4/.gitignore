@@ -5,6 +5,7 @@
 /strangers-demo-data/
 /grpc-data/
 /grpc-demo-data/
+/grpc-strangers-demo-data/
 /tokens.json
 /tokens.local.json
 /tokens.*.local.json

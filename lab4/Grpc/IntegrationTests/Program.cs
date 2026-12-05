@@ -4,7 +4,57 @@ using Grpc.Core;
 using Grpc.Net.Client;
 using GrpcContracts;
 
-if (args.Length == 5 && args[0] == "--publish"
+static Metadata AuthorizationMetadata(string token)
+{
+	return new Metadata { { "authorization", $"Bearer {token}" } };
+}
+
+if (args.Length >= 5 && args.Length <= 6 && args[0] == "--auth-probe"
+	&& Uri.TryCreate(args[1], UriKind.Absolute, out var probeAddress))
+{
+	using var probeChannel = GrpcChannel.ForAddress(probeAddress);
+	var probeClient = new Broker.BrokerClient(probeChannel);
+	var headers = new Metadata();
+	switch (args[4])
+	{
+		case "missing":
+			break;
+		case "unknown":
+			headers.Add("authorization", "Bearer unknown-test-token");
+			break;
+		case "malformed":
+			headers.Add("authorization", "Bearer");
+			break;
+		case "duplicate":
+			headers.Add("authorization", "Bearer teacher-token");
+			headers.Add("authorization", "Bearer ana-token");
+			break;
+		case "token" when args.Length == 6:
+			headers = AuthorizationMetadata(args[5]);
+			break;
+		default:
+			Console.Error.WriteLine("Invalid auth probe mode.");
+			return 2;
+	}
+
+	try
+	{
+		var result = await probeClient.PublishAsync(new PublishRequest
+		{
+			Topic = args[2],
+			Sender = args[3],
+			Body = "auth-probe"
+		}, headers: headers);
+		Console.WriteLine($"STATUS\tOK\t{result.Id}");
+	}
+	catch (RpcException exception)
+	{
+		Console.WriteLine($"STATUS\t{exception.StatusCode}");
+	}
+	return 0;
+}
+
+if (args.Length == 6 && args[0] == "--publish"
 	&& Uri.TryCreate(args[1], UriKind.Absolute, out var publishAddress))
 {
 	using var publishChannel = GrpcChannel.ForAddress(publishAddress);
@@ -15,8 +65,8 @@ if (args.Length == 5 && args[0] == "--publish"
 		{
 			Topic = args[2],
 			Sender = args[3],
-			Body = args[4]
-		});
+			Body = args[5]
+		}, headers: AuthorizationMetadata(args[4]));
 		Console.WriteLine($"ID\t{result.Id}");
 		return 0;
 	}
@@ -27,21 +77,21 @@ if (args.Length == 5 && args[0] == "--publish"
 	}
 }
 
-if (args.Length == 6 && args[0] == "--publish-many"
+if (args.Length == 7 && args[0] == "--publish-many"
 	&& Uri.TryCreate(args[1], UriKind.Absolute, out var publishManyAddress)
-	&& int.TryParse(args[5], out var publishCount) && publishCount > 0)
+	&& int.TryParse(args[6], out var publishCount) && publishCount > 0)
 {
 	using var publishManyChannel = GrpcChannel.ForAddress(publishManyAddress);
 	var publishManyClient = new Broker.BrokerClient(publishManyChannel);
 	var publishTasks = Enumerable.Range(0, publishCount).Select(async index =>
 	{
-		var body = $"{args[4]}-{index:D3}";
+		var body = $"{args[5]}-{index:D3}";
 		var result = await publishManyClient.PublishAsync(new PublishRequest
 		{
 			Topic = args[2],
 			Sender = args[3],
 			Body = body
-		});
+		}, headers: AuthorizationMetadata(args[4]));
 		return (result.Id, Body: body);
 	});
 	try
@@ -104,9 +154,9 @@ if (args.Length == 2 && args[0] == "--list-topics"
 	return 0;
 }
 
-if (args.Length != 1 || !Uri.TryCreate(args[0], UriKind.Absolute, out var brokerAddress))
+if (args.Length != 2 || !Uri.TryCreate(args[0], UriKind.Absolute, out var brokerAddress))
 {
-	Console.Error.WriteLine("Usage: GrpcIntegrationTests <broker-address> | --list-topics <address> | --publish <address> <topic> <sender> <body> | --publish-many <address> <topic> <sender> <prefix> <count> | --receive <address> <topic> <count>");
+	Console.Error.WriteLine("Usage: GrpcIntegrationTests <broker-address> <test-token> | --list-topics <address> | --publish <address> <topic> <sender> <token> <body> | --publish-many <address> <topic> <sender> <token> <prefix> <count> | --receive <address> <topic> <count> | --auth-probe <address> <topic> <sender> <mode> [token]");
 	return 2;
 }
 
@@ -117,6 +167,13 @@ using var isolatedPublisherChannel = GrpcChannel.ForAddress(brokerAddress);
 var client = new Broker.BrokerClient(channel);
 var secondClient = new Broker.BrokerClient(channel);
 var isolatedPublisher = new Broker.BrokerClient(isolatedPublisherChannel);
+var testHeaders = AuthorizationMetadata(args[1]);
+
+async Task<PublishReply> PublishMessageAsync(Broker.BrokerClient publisher, string topic, string sender, string body)
+{
+	using var call = publisher.PublishAsync(new PublishRequest { Topic = topic, Sender = sender, Body = body }, headers: testHeaders);
+	return await call.ResponseAsync;
+}
 
 void Assert(bool condition, string description)
 {
@@ -194,7 +251,7 @@ try
 
 	var gradeA = await StartSubscriberAsync("grades");
 	var gradeB = await StartSubscriberAsync("grades");
-	var first = await client.PublishAsync(new PublishRequest { Topic = "grades", Sender = "teacher", Body = "seed" });
+	var first = await PublishMessageAsync(client, "grades", "admin", "seed");
 	var firstA = await ReadOneAsync(gradeA);
 	var firstB = await ReadOneAsync(gradeB);
 	Assert(first.Id == 1 && firstA.Id == 1 && firstA.Body == "seed" && firstB.Id == 1, "publish returns ID and both subscribers receive the message");
@@ -202,14 +259,9 @@ try
 
 	var concurrentPublishes = Enumerable.Range(0, 40).Select(index => Task.Run(async () =>
 	{
-		var sender = index % 2 == 0 ? "publisher-a" : "publisher-b";
+		var sender = "admin";
 		var body = $"parallel-{index:D2}";
-		var reply = await (index % 2 == 0 ? client : secondClient).PublishAsync(new PublishRequest
-		{
-			Topic = "grades",
-			Sender = sender,
-			Body = body
-		});
+		var reply = await PublishMessageAsync(index % 2 == 0 ? client : secondClient, "grades", sender, body);
 		return (reply.Id, body);
 	}));
 	var concurrentResults = await Task.WhenAll(concurrentPublishes);
@@ -228,36 +280,32 @@ try
 	Assert(messagesA.Select(message => message.Id).SequenceEqual(Enumerable.Range(2, 40).Select(value => (long)value)), "per-topic delivery preserves FIFO ID order");
 
 	var newsSubscriber = await StartSubscriberAsync("news");
-	var news = await client.PublishAsync(new PublishRequest { Topic = "news", Sender = "editor", Body = "news-only" });
+	var news = await PublishMessageAsync(client, "news", "admin", "news-only");
 	var newsMessage = await ReadOneAsync(newsSubscriber);
 	Assert(news.Id == 1 && newsMessage.Id == 1, "a second topic starts its independent ID sequence at one");
 	Assert(newsMessage.Topic == "news" && newsMessage.Body == "news-only", "messages remain isolated to the selected topic");
 	await Task.Delay(200);
 	Assert(!gradeA.Received.Reader.TryRead(out _) && !gradeB.Received.Reader.TryRead(out _), "news messages are not delivered to grades subscribers");
 
-	var offline = await client.PublishAsync(new PublishRequest { Topic = "offline", Sender = "sender", Body = "nobody-listening" });
+	var offline = await PublishMessageAsync(client, "offline", "admin", "nobody-listening");
 	Assert(offline.Id == 1, "publishing without subscribers succeeds");
 	var lateOfflineSubscriber = await StartSubscriberAsync("offline");
 	await Task.Delay(200);
 	Assert(!lateOfflineSubscriber.Received.Reader.TryRead(out _), "new subscribers do not receive historical messages");
-	var offlineNext = await client.PublishAsync(new PublishRequest { Topic = "offline", Sender = "sender", Body = "after-subscribe" });
+	var offlineNext = await PublishMessageAsync(client, "offline", "admin", "after-subscribe");
 	var offlineDelivered = await ReadOneAsync(lateOfflineSubscriber);
 	Assert(offlineNext.Id == 2 && offlineDelivered.Body == "after-subscribe", "offline topic delivers new messages after subscription");
 
 	await gradeA.StopAsync();
-	var afterDisconnect = await client.PublishAsync(new PublishRequest { Topic = "grades", Sender = "teacher", Body = "peer-still-connected" });
+	var afterDisconnect = await PublishMessageAsync(client, "grades", "admin", "peer-still-connected");
 	var survivingMessage = await ReadOneAsync(gradeB);
 	Assert(afterDisconnect.Id == 42 && survivingMessage.Id == 42 && survivingMessage.Body == "peer-still-connected", "disconnecting one subscriber does not interrupt another");
 
 	var slowSubscriber = await StartSubscriberAsync("slow", pumpStream: false);
 	var largeBodies = Enumerable.Range(0, 32).Select(index => $"idle-{index:D2}:" + new string('x', 16 * 1024)).ToArray();
 	var publishTimer = Stopwatch.StartNew();
-	var promptCalls = largeBodies.Select(body => isolatedPublisher.PublishAsync(new PublishRequest
-	{
-		Topic = "slow",
-		Sender = "teacher",
-		Body = body
-	})).ToArray();
+	var promptCalls = largeBodies.Select(body => isolatedPublisher.PublishAsync(
+		new PublishRequest { Topic = "slow", Sender = "admin", Body = body }, headers: testHeaders)).ToArray();
 	PublishReply[] promptReplies;
 	try
 	{
@@ -281,7 +329,7 @@ try
 	var invalidPublish = false;
 	try
 	{
-		await client.PublishAsync(new PublishRequest { Topic = "", Sender = "teacher", Body = "invalid" });
+		await PublishMessageAsync(client, "", "admin", "invalid");
 	}
 	catch (RpcException exception) when (exception.StatusCode == StatusCode.InvalidArgument)
 	{

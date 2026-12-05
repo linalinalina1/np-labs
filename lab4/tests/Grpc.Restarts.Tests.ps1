@@ -15,7 +15,19 @@ $address = "http://127.0.0.1:$port"
 $tempDirectory = Join-Path ([IO.Path]::GetTempPath()) "lab4-grpc-restarts-$([guid]::NewGuid().ToString('N'))"
 $storageDirectory = Join-Path $tempDirectory 'store'
 $corruptStorage = Join-Path $tempDirectory 'corrupt-store'
+$tokenFile = Join-Path $tempDirectory 'tokens.json'
 New-Item -ItemType Directory -Path $storageDirectory -Force | Out-Null
+$tokenMap = @{
+    teacher = 'grpc-restart-teacher'
+    editor = 'grpc-restart-editor'
+    sender = 'grpc-restart-sender'
+    'writer-a' = 'grpc-restart-writer-a'
+    'writer-b' = 'grpc-restart-writer-b'
+}
+$tokenConfiguration = foreach ($entry in $tokenMap.GetEnumerator()) {
+    @{ token = $entry.Value; name = $entry.Key; topics = @('grades', 'news', 'offline', 'blocked') }
+}
+$tokenConfiguration | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tokenFile -Encoding utf8
 $checks = 0
 $broker = $null
 $allLogs = [System.Collections.Generic.List[string]]::new()
@@ -33,7 +45,7 @@ function Start-Broker([string]$storagePath) {
     $startInfo.RedirectStandardInput = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
-    foreach ($argument in @($brokerDll, $address, $storagePath)) {
+    foreach ($argument in @($brokerDll, $address, $storagePath, $tokenFile)) {
         $startInfo.ArgumentList.Add($argument)
     }
     $process = [Diagnostics.Process]::new()
@@ -117,7 +129,7 @@ function Get-Topics {
 }
 
 function Publish([string]$topic, [string]$sender, [string]$body) {
-    $result = Invoke-Helper @('--publish', $address, $topic, $sender, $body)
+    $result = Invoke-Helper @('--publish', $address, $topic, $sender, $tokenMap[$sender], $body)
     if ($result.ExitCode -eq 0 -and $result.Stdout -match '^ID\s+(\d+)') {
         return [pscustomobject]@{ Success = $true; Id = [int64]$Matches[1]; Stdout = $result.Stdout; Stderr = $result.Stderr }
     }
@@ -230,8 +242,8 @@ try {
     $nextBeforeConcurrency = Publish 'grades' 'teacher' 'before-concurrent-batch'
     Assert-True ($nextBeforeConcurrency.Success -and $nextBeforeConcurrency.Id -eq 8) 'the ID remains correct after temp recovery'
     $concurrentOutputs = @(
-        (Start-Process -FilePath dotnet -ArgumentList @($helperDll, '--publish-many', $address, 'grades', 'writer-a', 'A', '12') -PassThru -RedirectStandardOutput (Join-Path $tempDirectory 'writer-a.out') -RedirectStandardError (Join-Path $tempDirectory 'writer-a.err') -WindowStyle Hidden),
-        (Start-Process -FilePath dotnet -ArgumentList @($helperDll, '--publish-many', $address, 'grades', 'writer-b', 'B', '12') -PassThru -RedirectStandardOutput (Join-Path $tempDirectory 'writer-b.out') -RedirectStandardError (Join-Path $tempDirectory 'writer-b.err') -WindowStyle Hidden)
+        (Start-Process -FilePath dotnet -ArgumentList @($helperDll, '--publish-many', $address, 'grades', 'writer-a', $tokenMap['writer-a'], 'A', '12') -PassThru -RedirectStandardOutput (Join-Path $tempDirectory 'writer-a.out') -RedirectStandardError (Join-Path $tempDirectory 'writer-a.err') -WindowStyle Hidden),
+        (Start-Process -FilePath dotnet -ArgumentList @($helperDll, '--publish-many', $address, 'grades', 'writer-b', $tokenMap['writer-b'], 'B', '12') -PassThru -RedirectStandardOutput (Join-Path $tempDirectory 'writer-b.out') -RedirectStandardError (Join-Path $tempDirectory 'writer-b.err') -WindowStyle Hidden)
     )
     foreach ($process in $concurrentOutputs) {
         if (-not $process.WaitForExit(30000)) { Stop-Process -Id $process.Id -Force; throw 'Concurrent generated publisher timed out.' }

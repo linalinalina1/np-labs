@@ -1,6 +1,6 @@
 # Laboratory Work 4: A Message Broker
 
-Part 1 (HTTP), Tasks 1, 2, and 3, and Part 2 (gRPC), Task 1. The HTTP broker keeps accepted messages in memory and on disk while it is running and uses configured bearer-token authentication. The independent gRPC broker implements in-memory publish and delivery only; later gRPC tasks such as persistence and authentication are not included.
+Part 1 (HTTP), Tasks 1, 2, and 3, and Part 2 (gRPC), Tasks 1, 2, and 3. The HTTP and gRPC brokers are independently runnable. The gRPC broker supports persistent histories, restart recovery, and publisher authentication through gRPC metadata.
 
 ## Architecture
 
@@ -268,7 +268,7 @@ Protocol Buffers describes the service and its strongly typed request and respon
 
 `Publish` and `ListTopics` are unary RPCs: each request receives one response. `Subscribe` is a server-streaming RPC: the client makes one request and the server keeps its HTTP/2 response stream open, sending each new topic message. HTTP/2 multiplexes independent RPC streams over one connection and supports the long-lived subscription without polling. The local demonstration uses unencrypted HTTP/2 (h2c); use TLS in production.
 
-The HTTP and gRPC brokers run independently. HTTP Task 1/2/3 remains on port 8080, uses JSON over `HttpListener`, and has durable storage and publisher authentication. This gRPC task uses generated protobuf messages and HTTP/2, has in-memory histories only, and intentionally has no token authentication or REST endpoints. The two servers do not share runtime state.
+The HTTP and gRPC brokers run independently. HTTP Task 1/2/3 remains on port 8080, uses JSON over `HttpListener`, and has durable storage and publisher authentication. The gRPC broker uses generated protobuf messages and HTTP/2, has its own persistent histories, and authenticates only publishing RPCs through metadata. It exposes no REST endpoints. The two servers do not share runtime state or storage.
 
 ### Delivery and concurrency
 
@@ -285,10 +285,13 @@ dotnet restore MessageBroker.sln
 dotnet build MessageBroker.sln
 ```
 
-Run the gRPC broker in Terminal 1. It listens on all interfaces at port 5000 by default; pass a different HTTP/2 URL as its first argument to change the address:
+Copy the demonstration credentials to a local file, resolve both paths from `lab4`, then run the gRPC broker in Terminal 1. It listens on all interfaces at port 5000 by default; pass a different HTTP/2 URL as its first argument to change the address:
 
 ```powershell
-dotnet run --project Grpc/Broker -- http://0.0.0.0:5000
+Copy-Item .\tokens.example.json .\tokens.json
+$storagePath = Join-Path (Get-Location).Path 'grpc-data'
+$tokensPath = (Resolve-Path .\tokens.json).Path
+dotnet run --project Grpc/Broker -- http://0.0.0.0:5000 $storagePath $tokensPath
 ```
 
 For local-only use, `http://localhost:5000` is also suitable. Start two subscribers in separate terminals and two publishers in separate terminals:
@@ -296,8 +299,8 @@ For local-only use, `http://localhost:5000` is also suitable. Start two subscrib
 ```powershell
 dotnet run --project Grpc/Subscriber -- http://localhost:5000 grades
 dotnet run --project Grpc/Subscriber -- http://localhost:5000 grades
-dotnet run --project Grpc/Publisher -- http://localhost:5000 grades teacher
-dotnet run --project Grpc/Publisher -- http://localhost:5000 grades assistant
+dotnet run --project Grpc/Publisher -- http://localhost:5000 grades teacher teacher-token
+dotnet run --project Grpc/Publisher -- http://localhost:5000 grades admin admin-token
 ```
 
 Enter `Lab 3 grades are online` in one publisher and `review session at 3` in the other. Both subscribers should print both messages in the same order, for example:
@@ -326,14 +329,14 @@ New-NetFirewallRule -DisplayName "Lab 4 gRPC broker" -Direction Inbound -Protoco
 Run the server bound to all interfaces:
 
 ```powershell
-dotnet run --project Grpc/Broker -- http://0.0.0.0:5000
+dotnet run --project Grpc/Broker -- http://0.0.0.0:5000 $storagePath $tokensPath
 ```
 
 Find the broker computer's LAN IPv4 address with `ipconfig`. From each publisher/subscriber computer, replace `192.168.1.25` with that address:
 
 ```powershell
 dotnet run --project Grpc/Subscriber -- http://192.168.1.25:5000 grades
-dotnet run --project Grpc/Publisher -- http://192.168.1.25:5000 grades teacher
+dotnet run --project Grpc/Publisher -- http://192.168.1.25:5000 grades teacher teacher-token
 ```
 
 The `Grpc.Net.Client` endpoint uses the same HTTP/2 URL. Network isolation or local firewall policy may also need to allow the connection. Plain HTTP/2 is for this local lab only; configure TLS before exposing a production service.
@@ -381,33 +384,36 @@ From the `lab4` directory, build and start the broker with a dedicated gRPC stor
 ```powershell
 dotnet restore MessageBroker.sln
 dotnet build MessageBroker.sln
-dotnet run --project Grpc/Broker -- http://localhost:5000 .\grpc-demo-data
+if (-not (Test-Path .\tokens.json)) { Copy-Item .\tokens.example.json .\tokens.json }
+$storagePath = Join-Path (Get-Location).Path 'grpc-restarts-demo-data'
+$tokensPath = (Resolve-Path .\tokens.json).Path
+dotnet run --project Grpc/Broker -- http://localhost:5000 $storagePath $tokensPath
 ```
 
 In separate terminals, start two publishers and send two messages to `grades`:
 
 ```powershell
-dotnet run --project Grpc/Publisher -- http://localhost:5000 grades teacher
-dotnet run --project Grpc/Publisher -- http://localhost:5000 grades assistant
+dotnet run --project Grpc/Publisher -- http://localhost:5000 grades teacher teacher-token
+dotnet run --project Grpc/Publisher -- http://localhost:5000 grades admin admin-token
 ```
 
-Enter `grade one` in the teacher publisher and `grade two` in the assistant publisher; the returned IDs should be 1 and 2. In another publisher terminal, publish to a different topic:
+Enter `grade one` in the teacher publisher and `grade two` in the admin publisher; the returned IDs should be 1 and 2. In another publisher terminal, publish to a different topic:
 
 ```powershell
-dotnet run --project Grpc/Publisher -- http://localhost:5000 news editor
+dotnet run --project Grpc/Publisher -- http://localhost:5000 news admin admin-token
 ```
 
 Enter `news one`; its ID should be 1. List counts through the generated client and inspect the persisted JSON files:
 
 ```powershell
 dotnet run --project Grpc/IntegrationTests -- --list-topics http://localhost:5000
-Get-ChildItem .\grpc-demo-data\topics\*.json | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json | Format-Table id,topic,sender,body,time }
+Get-ChildItem -Path (Join-Path $storagePath 'topics\*.json') | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json | Format-Table id,topic,sender,body,time }
 ```
 
 Expected counts are `grades: 2` and `news: 1`. Capture the accepted IDs, counts, and stored message fields/timestamps. In the broker terminal, type `exit` for a normal shutdown, then restart with the same address and storage directory:
 
 ```powershell
-dotnet run --project Grpc/Broker -- http://localhost:5000 .\grpc-demo-data
+dotnet run --project Grpc/Broker -- http://localhost:5000 $storagePath $tokensPath
 ```
 
 Run `--list-topics` again; both counts should be restored. Publish `grade three after restart` to `grades` and `news two after restart` to `news`; the returned IDs should be 3 and 2 respectively. Capture the restored counts and continued IDs.
@@ -415,7 +421,7 @@ Run `--list-topics` again; both counts should be restored. Publish `grade three 
 To demonstrate forced process termination after completed acknowledgements, publish one more message and confirm its successful ID first. Find the process using the selected gRPC storage path, inspect its ID, then terminate only that broker process:
 
 ```powershell
-$brokerProcess = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'GrpcBroker\.dll|Grpc[/\\]Broker' -and $_.CommandLine -match 'grpc-demo-data' } | Select-Object -First 1
+$brokerProcess = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'GrpcBroker\.dll|Grpc[/\\]Broker' -and $_.CommandLine -like "*$storagePath*" } | Select-Object -First 1
 $brokerProcess | Select-Object ProcessId,CommandLine
 Stop-Process -Id $brokerProcess.ProcessId -Force
 ```
@@ -431,3 +437,95 @@ Run the dedicated generated-client restart suite after building:
 ```
 
 It uses an isolated port and temporary storage. It covers normal restart, restored fields and timestamps, independent ID continuation, forced termination after acknowledged publications, incomplete-temp cleanup while preserving the original committed file, concurrent persisted publishing, a deterministic storage failure and retry, delivery of only the committed retry, and corrupted committed data refusing startup. The incomplete-write case is an explicit simulation: the test places a partial `.tmp` file beside a valid committed file, restarts the broker, and checks that the temp is removed and committed bytes are unchanged. It does not kill the broker during an active write.
+
+## Part 2 - gRPC, Task 3: Strangers
+
+### Authentication and authorization
+
+Authentication proves the publisher's identity using a Bearer token. Authorization checks whether that configured publisher may publish to the requested topic. The existing HTTP implementation sends the credential in the `Authorization: Bearer <token>` HTTP request header. The gRPC implementation sends the same scheme as a gRPC metadata entry with key `authorization`; it is not part of `PublishRequest` and does not change `broker.proto`. The server reads it from `ServerCallContext.RequestHeaders`. The generated Publisher creates a per-call `Metadata` collection and attaches the value to every Publish RPC.
+
+Missing, malformed, duplicate/ambiguous, or unknown credentials return gRPC `Unauthenticated`. A valid publisher attempting a disallowed topic or a mismatched `sender` returns `PermissionDenied`. These are gRPC RPC statuses, not HTTP 401/403 application responses. The identity and permissions come from the JSON token file; the sender must exactly match the configured name. Broker logs record authentication and authorization outcomes, but never include raw tokens.
+
+`Subscribe` and `ListTopics` do not require authentication. Rejected publications are checked before topic lookup, persistence, ID assignment, and delivery enqueue, so they cannot create a topic, change counts or files, consume an ID, or reach a subscriber. Successful publication still returns only after the existing atomic persistent commit completes.
+
+### Token configuration and startup
+
+Use the tracked `tokens.example.json` demonstration credentials, copied to ignored local `tokens.json`. The gRPC Broker accepts the listen address, storage directory, and token file as its first, second, and third arguments. The equivalent environment variable for the token path is `GRPC_BROKER_TOKENS_FILE`; the second argument or `GRPC_BROKER_STORAGE_DIR` selects storage. Startup validates the complete file before loading storage or accepting RPCs. Missing files, invalid JSON, duplicate tokens, malformed tokens, invalid names, and invalid topic permissions stop startup; authentication is never silently disabled.
+
+From the `lab4` directory, resolve both filesystem paths before launching. This avoids `dotnet run` project-directory differences and keeps the gRPC store separate from HTTP `data/`:
+
+```powershell
+if (-not (Test-Path .\tokens.json)) { Copy-Item .\tokens.example.json .\tokens.json }
+$storagePath = Join-Path (Get-Location).Path 'grpc-strangers-demo-data'
+$tokensPath = (Resolve-Path .\tokens.json).Path
+dotnet run --project Grpc/Broker -- http://localhost:5000 $storagePath $tokensPath
+```
+
+### Manual demonstration
+
+Keep the broker running in Terminal 1. In Terminal 2, start a subscriber; it connects without credentials:
+
+```powershell
+dotnet run --project Grpc/Subscriber -- http://localhost:5000 grades
+```
+
+In Terminal 3, publish as the authorized teacher:
+
+```powershell
+dotnet run --project Grpc/Publisher -- http://localhost:5000 grades teacher teacher-token
+```
+
+Enter `grade one`. Expect `Published; id=1; result=accepted` and `[grades] teacher: grade one` in the subscriber. Then demonstrate a valid identity with a forbidden topic:
+
+```powershell
+dotnet run --project Grpc/Publisher -- http://localhost:5000 news teacher teacher-token
+```
+
+Enter `news denied`. Expect `gRPC PermissionDenied`; no `news` topic or file is created. The Publisher remains interactive. Demonstrate sender impersonation with:
+
+```powershell
+dotnet run --project Grpc/Publisher -- http://localhost:5000 grades admin teacher-token
+```
+
+Enter `spoof attempt`. Expect `gRPC PermissionDenied`; the sender cannot be changed from `teacher` to `admin`. Exit that Publisher with Ctrl+C. To demonstrate an unknown token, use `dotnet run --project Grpc/Publisher -- http://localhost:5000 grades teacher wrong-token`, enter a line, and expect `gRPC Unauthenticated`.
+
+Return to the authorized teacher Publisher and send `grade two`. It should be accepted as ID 2, proving that forbidden and spoofed requests consumed no IDs and reached no subscribers. A valid multi-topic publisher can use:
+
+```powershell
+dotnet run --project Grpc/Publisher -- http://localhost:5000 news admin admin-token
+```
+
+Enter `news one`; expect ID 1. List topics without authentication and inspect persistent histories:
+
+```powershell
+dotnet run --project Grpc/IntegrationTests -- --list-topics http://localhost:5000
+Get-ChildItem -Path (Join-Path $storagePath 'topics\*.json') | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json | Format-Table id,topic,sender,body,time }
+```
+
+The list should show `grades: 2` and `news: 1`; the subscriber should show only the two accepted grades messages. Capture the broker, Publisher statuses, public subscriber output, counts, and stored files for the report. Authentication metadata is separate from the unchanged protobuf message format.
+
+Type `exit` in Terminal 1 for a normal shutdown, then restart with the same absolute paths:
+
+```powershell
+dotnet run --project Grpc/Broker -- http://localhost:5000 $storagePath $tokensPath
+dotnet run --project Grpc/IntegrationTests -- --list-topics http://localhost:5000
+```
+
+The restored list should still show `grades: 2` and `news: 1`. Publishing `grade three after restart` with the teacher credentials should return ID 3; the forbidden teacher-on-news request must still return `PermissionDenied`. Inspect the JSON again and capture the preserved history and continued ID.
+
+### Integration tests
+
+Run all six suites from `lab4`:
+
+```powershell
+dotnet restore MessageBroker.sln
+dotnet build MessageBroker.sln
+.\tests\Integration.Tests.ps1
+.\tests\Restarts.Tests.ps1
+.\tests\Strangers.Tests.ps1
+.\tests\Grpc.Integration.Tests.ps1
+.\tests\Grpc.Restarts.Tests.ps1
+.\tests\Grpc.Strangers.Tests.ps1
+```
+
+The gRPC Strangers suite uses the actual generated clients and Metadata, plus the real gRPC Publisher. It covers allowed/forbidden topics, missing, unknown, malformed and duplicate metadata, impersonation, unchanged IDs/files/counts for rejected calls, public Subscribe/ListTopics, authentication after restart, invalid token configuration startup, log redaction, and interactive Publisher status output. Every test uses isolated ports, storage, and credentials. Plain HTTP/2 and the example tokens are for controlled laboratory use only. Production credentials must be protected and the service must use TLS.

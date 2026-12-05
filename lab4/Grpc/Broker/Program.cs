@@ -19,6 +19,23 @@ if (!Uri.TryCreate(address, UriKind.Absolute, out var listenAddress)
 var storageDirectory = args.ElementAtOrDefault(1)
 	?? Environment.GetEnvironmentVariable("GRPC_BROKER_STORAGE_DIR")
 	?? "grpc-data";
+var tokenFile = args.ElementAtOrDefault(2)
+	?? Environment.GetEnvironmentVariable("GRPC_BROKER_TOKENS_FILE")
+	?? "tokens.json";
+GrpcPublisherCredentials publishers;
+try
+{
+	publishers = GrpcPublisherCredentials.Load(Path.GetFullPath(tokenFile));
+	GrpcLog.Write("configuration", "-", "-", "-", $"loaded publishers={publishers.Count}");
+}
+catch (Exception exception)
+{
+	GrpcLog.Write("configuration", "-", "-", "-", $"token configuration failed {exception.GetType().Name}");
+	Console.Error.WriteLine($"Could not load gRPC publisher tokens: {exception.Message}");
+	Environment.ExitCode = 1;
+	return;
+}
+
 var brokerState = new GrpcBrokerState(Path.GetFullPath(storageDirectory));
 try
 {
@@ -40,6 +57,7 @@ builder.WebHost.ConfigureKestrel(options =>
 });
 builder.Services.AddGrpc();
 builder.Services.AddSingleton(brokerState);
+builder.Services.AddSingleton(publishers);
 
 var app = builder.Build();
 app.MapGrpcService<GrpcBrokerService>();
@@ -56,22 +74,38 @@ await serverTask;
 internal sealed class GrpcBrokerService : Broker.BrokerBase
 {
 	private readonly GrpcBrokerState _brokerState;
+	private readonly GrpcPublisherCredentials _publishers;
 
-	public GrpcBrokerService(GrpcBrokerState brokerState)
+	public GrpcBrokerService(GrpcBrokerState brokerState, GrpcPublisherCredentials publishers)
 	{
 		_brokerState = brokerState;
+		_publishers = publishers;
 	}
 
 	public override Task<PublishReply> Publish(PublishRequest request, ServerCallContext context)
 	{
 		var client = context.Peer;
+		var publisher = Authenticate(request, context);
 		if (!IsValidName(request.Topic, 128) || !IsValidName(request.Sender, 128))
 		{
-			GrpcLog.Write("Publish", client, request.Topic, "-", "invalid request");
+			GrpcLog.Write("Publish", client, request.Topic, "-", "rejected InvalidArgument invalid request");
 			throw new RpcException(new Status(StatusCode.InvalidArgument, "A valid topic and sender are required."));
 		}
 
-	var state = _brokerState.GetOrAddTopic(request.Topic);
+		if (!publisher.Topics.Contains(request.Topic, StringComparer.Ordinal))
+		{
+			GrpcLog.Write("authorization", client, request.Topic, "-", $"rejected PermissionDenied forbidden topic publisher={publisher.Name}");
+			throw new RpcException(new Status(StatusCode.PermissionDenied, "The publisher is not authorized for this topic."));
+		}
+
+		GrpcLog.Write("authorization", client, request.Topic, "-", $"authorized publisher={publisher.Name}");
+		if (!string.Equals(request.Sender, publisher.Name, StringComparison.Ordinal))
+		{
+			GrpcLog.Write("authorization", client, request.Topic, "-", $"rejected PermissionDenied sender impersonation publisher={publisher.Name}");
+			throw new RpcException(new Status(StatusCode.PermissionDenied, "The sender must match the authenticated publisher."));
+		}
+
+		var state = _brokerState.GetOrAddTopic(request.Topic);
 		Message message;
 		lock (state.Sync)
 		{
@@ -107,6 +141,48 @@ internal sealed class GrpcBrokerService : Broker.BrokerBase
 		GrpcLog.Write("persistence", client, request.Topic, message.Id.ToString(), "committed");
 		GrpcLog.Write("Publish", client, request.Topic, message.Id.ToString(), "accepted");
 		return Task.FromResult(new PublishReply { Id = message.Id });
+	}
+
+	private PublisherCredential Authenticate(PublishRequest request, ServerCallContext context)
+	{
+		var client = context.Peer;
+		var authorizationEntries = context.RequestHeaders
+			.Where(entry => string.Equals(entry.Key, "authorization", StringComparison.OrdinalIgnoreCase))
+			.ToArray();
+		if (authorizationEntries.Length != 1)
+		{
+			var reason = authorizationEntries.Length == 0 ? "missing authorization metadata" : "ambiguous authorization metadata";
+			GrpcLog.Write("authentication", client, request.Topic, "-", $"rejected Unauthenticated {reason}");
+			throw new RpcException(new Status(StatusCode.Unauthenticated, "Exactly one Bearer authorization metadata value is required."));
+		}
+
+		var authorization = authorizationEntries[0].Value;
+		if (authorization.Contains(','))
+		{
+			GrpcLog.Write("authentication", client, request.Topic, "-", "rejected Unauthenticated ambiguous authorization metadata");
+			throw new RpcException(new Status(StatusCode.Unauthenticated, "Duplicate authorization metadata is not allowed."));
+		}
+
+		var separator = authorization.IndexOf(' ');
+		if (separator <= 0
+			|| !string.Equals(authorization[..separator], "Bearer", StringComparison.OrdinalIgnoreCase)
+			|| separator == authorization.Length - 1
+			|| authorization[(separator + 1)..].Contains(' ')
+			|| !GrpcPublisherCredentials.IsValidToken(authorization[(separator + 1)..]))
+		{
+			GrpcLog.Write("authentication", client, request.Topic, "-", "rejected Unauthenticated malformed Bearer metadata");
+			throw new RpcException(new Status(StatusCode.Unauthenticated, "Authorization metadata must use 'Bearer <token>'."));
+		}
+
+		var token = authorization[(separator + 1)..];
+		if (!_publishers.TryGetValue(token, out var publisher))
+		{
+			GrpcLog.Write("authentication", client, request.Topic, "-", "rejected Unauthenticated unknown token");
+			throw new RpcException(new Status(StatusCode.Unauthenticated, "The Bearer token is not recognized."));
+		}
+
+		GrpcLog.Write("authentication", client, request.Topic, "-", $"authenticated publisher={publisher.Name}");
+		return publisher;
 	}
 
 	public override async Task Subscribe(SubscribeRequest request, IServerStreamWriter<Message> responseStream, ServerCallContext context)
