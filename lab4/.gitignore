@@ -1,0 +1,6 @@
+**/bin/
+**/obj/
+/data/
+/demo-data/
+**/*.json.*.tmp
+/demo-task2/
