@@ -6,14 +6,14 @@ public sealed class CoffeeShop : IDisposable
 {
     private static readonly Dictionary<string, int> Times = new()
     {
-        ["coffee"] = 4, ["tea"] = 3, ["croissant"] = 2
+        ["coffee"] = 4, ["tea"] = 3, ["croissant"] = 2, ["juice"] =4,
     };
     private readonly Dictionary<string, int> stock;
     private readonly object stockLock = new();
     private int nextId = 1;
     private readonly ProviderNotifications notifications = new();
     private ClientSession? provider;
-    private readonly Dictionary<string, long> reserved = new() { ["coffee"] = 0, ["tea"] = 0, ["croissant"] = 0 };
+    private readonly Dictionary<string, long> reserved = new() { ["coffee"] = 0, ["tea"] = 0, ["croissant"] = 0, ["juice"] = 0};
     private readonly Dictionary<ClientSession, HashSet<QueuedOrder>> sessions = new();
     private bool stopping;
     private int disposed;
@@ -32,9 +32,9 @@ public sealed class CoffeeShop : IDisposable
     }
 
     public CoffeeShop() : this(Random.Shared.Next(10, 51), Random.Shared.Next(10, 51), Random.Shared.Next(10, 51)) { }
-    public CoffeeShop(int coffee, int tea, int croissant) => stock = new()
+    public CoffeeShop(int coffee, int tea, int croissant, int juice) => stock = new()
     {
-        ["coffee"] = coffee, ["tea"] = tea, ["croissant"] = croissant
+        ["coffee"] = coffee, ["tea"] = tea, ["croissant"] = croissant, ["juice"] = juice,
     };
 
     public string Menu()
